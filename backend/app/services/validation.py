@@ -9,8 +9,9 @@ from jsonschema.exceptions import SchemaError
 
 
 class JsonSchemaValidationError(ValueError):
-    def __init__(self, errors: list[str]):
+    def __init__(self, errors: list[str], *, schema_name: str | None = None):
         self.errors = errors
+        self.schema_name = schema_name
         super().__init__("; ".join(errors))
 
 
@@ -49,5 +50,8 @@ def validate_json_document(document: dict[str, Any], schema_name: str) -> None:
     messages = []
     for error in validation_errors:
         location = ".".join(str(part) for part in error.absolute_path) or "$"
-        messages.append(f"{location}: {error.message}")
-    raise JsonSchemaValidationError(messages)
+        if error.validator == "maxItems":
+            messages.append(f"{location}: array has {len(error.instance)} items, limit is {error.validator_value}")
+        else:
+            messages.append(f"{location}: {error.message}")
+    raise JsonSchemaValidationError(messages, schema_name=schema_name)

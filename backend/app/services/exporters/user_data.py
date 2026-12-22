@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, BinaryIO
 
 from app.extensions import db
 from app.models import (
@@ -21,6 +21,7 @@ from app.services.exporters.base import (
     BaseExporter,
     ExportArtifact,
     ExportError,
+    iter_json_bytes,
     serialize_json,
 )
 from app.services.exporters.medical_lab import build_medical_lab_document
@@ -315,10 +316,19 @@ class UserDataJsonExporter(BaseExporter):
     format_name = "json"
 
     def export(self, resource: User, user_id: int) -> ExportArtifact:
-        document = build_user_data_document(resource, user_id)
-        validate_json_document(document, "user_data_export")
         return ExportArtifact(
-            content=serialize_json(document),
+            content=serialize_json(validated_user_data_document(resource, user_id)),
             mimetype="application/json",
             extension="json",
         )
+
+    def write(self, resource: User, user_id: int, output: BinaryIO) -> None:
+        document = validated_user_data_document(resource, user_id)
+        for chunk in iter_json_bytes(document):
+            output.write(chunk)
+
+
+def validated_user_data_document(user: User, user_id: int) -> dict[str, Any]:
+    document = build_user_data_document(user, user_id)
+    validate_json_document(document, "user_data_export")
+    return document

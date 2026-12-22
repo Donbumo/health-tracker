@@ -1,9 +1,11 @@
 import json
 import hashlib
 import os
+import uuid
 from datetime import datetime, timezone
-from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryFile
+from time import perf_counter
 from zoneinfo import ZoneInfo
 
 from flask import (
@@ -168,16 +170,58 @@ def help_center():
 @main_bp.get("/account/export.json")
 @login_required
 def export_account_data():
-    artifact = UserDataJsonExporter().export(
-        current_user._get_current_object(),
-        current_user.id,
+    request_id = uuid.uuid4().hex
+    started = perf_counter()
+    user = current_user._get_current_object()
+    try:
+        export = TemporaryFile(mode="w+b")
+        try:
+            UserDataJsonExporter().write(user, user.id, export)
+            size = export.tell()
+            # Flush before responding so a failed write cannot produce a partial 200.
+            export.seek(0)
+        except BaseException:
+            export.close()
+            raise
+    except Exception as error:
+        return _account_export_failure(error, request_id, started)
+    try:
+        response = send_file(
+            export,
+            mimetype="application/json",
+            as_attachment=True,
+            download_name=f"health_tracker_user_{user.id}_export.json",
+            conditional=False,
+        )
+        response.content_length = size
+        response.make_conditional(request, accept_ranges=True, complete_length=size)
+    except BaseException:
+        export.close()
+        raise
+    current_app.logger.info(
+        "account_export_ready request_id=%s bytes=%d elapsed_ms=%d",
+        request_id, size, (perf_counter() - started) * 1000,
     )
-    return send_file(
-        BytesIO(artifact.content),
-        mimetype=artifact.mimetype,
-        as_attachment=True,
-        download_name=f"health_tracker_user_{current_user.id}_export.json",
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+def _account_export_failure(error: Exception, request_id: str, started: float):
+    schema = error.schema_name if isinstance(error, JsonSchemaValidationError) else None
+    current_app.logger.error(
+        "account_export_failed request_id=%s endpoint=%s error_type=%s schema=%s elapsed_ms=%d",
+        request_id, request.endpoint, type(error).__name__, schema, (perf_counter() - started) * 1000,
     )
+    response = make_response(
+        "No se pudo generar la exportación de cuenta completa.",
+        503 if isinstance(error, OSError) else 500,
+    )
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @main_bp.get("/account/data")
@@ -382,21 +426,20 @@ def account_backups():
 def new_account_backup():
     form = AccountBackupCreateForm()
     service = AccountBackupService()
-    preview = service.preview(
-        current_user._get_current_object(),
-        user_id=current_user.id,
-    )
-    if form.validate_on_submit():
-        try:
-            record = service.create(
-                current_user._get_current_object(),
-                user_id=current_user.id,
-            )
-        except BackupError as error:
-            flash(str(error), "danger")
-        else:
-            flash("Backup ZIP generado y verificado.", "success")
-            return redirect(url_for("main.account_backup_detail", backup_id=record.id))
+    user = current_user._get_current_object()
+    started = perf_counter()
+    try:
+        if form.validate_on_submit():
+            try:
+                record = service.create(user, user_id=user.id)
+            except BackupError as error:
+                flash(str(error), "danger")
+            else:
+                flash("Backup ZIP generado y verificado.", "success")
+                return redirect(url_for("main.account_backup_detail", backup_id=record.id))
+        preview = service.preview(user, user_id=user.id)
+    except Exception as error:
+        return _account_export_failure(error, uuid.uuid4().hex, started)
     return render_template("account/backup_new.html", form=form, preview=preview)
 
 

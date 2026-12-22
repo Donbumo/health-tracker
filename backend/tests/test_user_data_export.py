@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 from datetime import date
 from decimal import Decimal
 
@@ -8,6 +9,7 @@ from app.extensions import db
 from app.models import DailyEnergy, User
 from app.services.demo_seed import DEMO_EMAIL, DEMO_PASSWORD
 from app.services.exporters import ExportError
+from app.services.exporters.base import iter_json_bytes, serialize_json
 from app.services.exporters.user_data import UserDataJsonExporter
 from app.services.validation import validate_json_document
 from tests.conftest import login
@@ -18,6 +20,35 @@ def test_account_export_requires_login(client):
 
     assert response.status_code == 302
     assert "/login" in response.headers["Location"]
+
+
+def test_account_export_chunk_encoding_matches_existing_json_bytes():
+    document = {"z": [{"value": 'QA "ficticia" ñ 🧪\n'}, None, 42.5], "a": {}}
+    assert b"".join(iter_json_bytes(document)) == serialize_json(document)
+
+
+@pytest.mark.parametrize(("error", "status"), [(OSError, 503), (ValueError, 500)])
+def test_account_export_cleans_up_failed_generation(client, user, monkeypatch, caplog, error, status):
+    from app.main import routes
+
+    temporary_export = BytesIO()
+
+    def fail_after_writing(exporter, owner, owner_id, output):
+        assert owner.id == owner_id == user
+        output.write(b'{"qa": "incomplete')
+        raise error("QA private fixture sentinel")
+
+    monkeypatch.setattr(routes, "TemporaryFile", lambda **_: temporary_export)
+    monkeypatch.setattr(UserDataJsonExporter, "write", fail_after_writing)
+    login(client)
+    with client.get("/account/export.json") as response:
+        assert response.status_code == status
+        assert "Content-Disposition" not in response.headers
+        assert b"incomplete" not in response.data
+        assert response.headers["X-Request-ID"] in caplog.text
+        assert "QA private fixture sentinel" not in response.get_data(as_text=True)
+    assert "QA private fixture sentinel" not in caplog.text
+    assert temporary_export.closed
 
 
 def test_account_export_contains_all_demo_sections_without_sensitive_fields(app, client):
@@ -31,6 +62,9 @@ def test_account_export_contains_all_demo_sections_without_sensitive_fields(app,
     assert response.status_code == 200
     assert response.mimetype == "application/json"
     assert "attachment" in response.headers["Content-Disposition"]
+    assert response.content_length == len(response.data)
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert document["schema_version"] == "1.0"
     assert document["type"] == "user_data_export"
     assert document["user"]["email"] == DEMO_EMAIL

@@ -61,3 +61,18 @@ def test_user_data_export_schema_allows_future_sections(app):
 
     with app.app_context():
         validate_json_document(document, "user_data_export")
+
+
+def test_array_limit_error_reports_counts_without_reporting_items(app):
+    document = _valid_export()
+    bundle = {
+        "schema_version": "2.0",
+        "type": "nutrition_intelligence",
+        "foods": [], "templates": [], "logs": [], "authorities": [],
+    }
+    document["data"]["nutrition_intelligence"] = [bundle, bundle]
+    with app.app_context(), pytest.raises(JsonSchemaValidationError) as error:
+        validate_json_document(document, "user_data_export")
+    assert error.value.errors == [
+        "data.nutrition_intelligence: array has 2 items, limit is 1",
+    ]

@@ -2,6 +2,7 @@ import json
 import hashlib
 import os
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -29,6 +30,12 @@ from sqlalchemy.orm import selectinload
 
 from app.extensions import db
 from app.main import main_bp
+from app.main.account_export import (
+    AccountExportBody,
+    AccountExportPreparationTimeout,
+    AccountExportResponse,
+    preparation_checkpoint,
+)
 from app.main.forms import (
     AccountPreferencesForm,
     AccountBackupCreateForm,
@@ -64,6 +71,7 @@ from app.services.api_device_deletion import (
 from app.services.backups import (
     AccountBackupService,
     BackupError,
+    BackupPreflightError,
     BackupRestoreCoordinator,
     BackupSecurityError,
     BackupTokenError,
@@ -174,38 +182,37 @@ def export_account_data():
     started = perf_counter()
     user = current_user._get_current_object()
     try:
-        export = TemporaryFile(mode="w+b")
-        try:
-            UserDataJsonExporter().write(user, user.id, export)
+        with ExitStack() as pending:
+            export = pending.enter_context(TemporaryFile(mode="w+b"))
+            checkpoint = preparation_checkpoint(request.environ.get("SERVER_SOFTWARE", ""), started)
+            UserDataJsonExporter().write(user, user.id, export, checkpoint=checkpoint)
             size = export.tell()
             # Flush before responding so a failed write cannot produce a partial 200.
             export.seek(0)
-        except BaseException:
-            export.close()
-            raise
+            if checkpoint is not None:
+                checkpoint()
+            body = AccountExportBody(
+                export, size, logger=current_app.logger, request_id=request_id,
+                started=started, send_body=request.method == "GET",
+            )
+            response = AccountExportResponse(body, mimetype="application/json")
+            response.content_length = size
+            response.headers.set(
+                "Content-Disposition", "attachment",
+                filename=f"health_tracker_user_{user.id}_export.json",
+            )
+            response.headers["X-Request-ID"] = request_id
+            response.headers["Accept-Ranges"] = "none"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Cache-Control"] = "private, no-store"
+            current_app.logger.info(
+                "account_export_ready request_id=%s bytes=%d elapsed_ms=%d",
+                request_id, size, (perf_counter() - started) * 1000,
+            )
+            pending.pop_all()
+            return response
     except Exception as error:
         return _account_export_failure(error, request_id, started)
-    try:
-        response = send_file(
-            export,
-            mimetype="application/json",
-            as_attachment=True,
-            download_name=f"health_tracker_user_{user.id}_export.json",
-            conditional=False,
-        )
-        response.content_length = size
-        response.make_conditional(request, accept_ranges=True, complete_length=size)
-    except BaseException:
-        export.close()
-        raise
-    current_app.logger.info(
-        "account_export_ready request_id=%s bytes=%d elapsed_ms=%d",
-        request_id, size, (perf_counter() - started) * 1000,
-    )
-    response.headers["X-Request-ID"] = request_id
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Cache-Control"] = "private, no-store"
-    return response
 
 
 def _account_export_failure(error: Exception, request_id: str, started: float):
@@ -214,9 +221,16 @@ def _account_export_failure(error: Exception, request_id: str, started: float):
         "account_export_failed request_id=%s endpoint=%s error_type=%s schema=%s elapsed_ms=%d",
         request_id, request.endpoint, type(error).__name__, schema, (perf_counter() - started) * 1000,
     )
+    if isinstance(error, AccountExportPreparationTimeout):
+        message = "La exportación excedió el tiempo de preparación disponible."
+    elif isinstance(error, OSError):
+        message = "El almacenamiento temporal para exportar no está disponible. Inténtalo más tarde."
+    else:
+        message = "No se pudo generar la exportación de cuenta completa."
+    unavailable = isinstance(error, (AccountExportPreparationTimeout, OSError))
     response = make_response(
-        "No se pudo generar la exportación de cuenta completa.",
-        503 if isinstance(error, OSError) else 500,
+        f"{message} Referencia de diagnóstico {request_id}.",
+        503 if unavailable else 500,
     )
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -429,15 +443,17 @@ def new_account_backup():
     user = current_user._get_current_object()
     started = perf_counter()
     try:
+        checkpoint = preparation_checkpoint(request.environ.get("SERVER_SOFTWARE", ""), started)
         if form.validate_on_submit():
             try:
-                record = service.create(user, user_id=user.id)
-            except BackupError as error:
-                flash(str(error), "danger")
+                record = service.create(user, user_id=user.id, checkpoint=checkpoint)
+            except BackupPreflightError as error:
+                preview = error.preview
             else:
                 flash("Backup ZIP generado y verificado.", "success")
                 return redirect(url_for("main.account_backup_detail", backup_id=record.id))
-        preview = service.preview(user, user_id=user.id)
+        else:
+            preview = service.preview(user, user_id=user.id, checkpoint=checkpoint)
     except Exception as error:
         return _account_export_failure(error, uuid.uuid4().hex, started)
     return render_template("account/backup_new.html", form=form, preview=preview)

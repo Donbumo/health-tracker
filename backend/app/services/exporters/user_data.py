@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
+
+from flask import current_app
 
 from app.extensions import db
 from app.models import (
@@ -206,7 +208,7 @@ def _export_record_metadata(record: ExportRecord, user_id: int) -> dict[str, Any
     }
 
 
-def build_user_data_document(user: User, user_id: int) -> dict[str, Any]:
+def build_user_data_document(user: User, user_id: int, *, validate_bundle: bool = True) -> dict[str, Any]:
     if user.id != user_id:
         raise ExportError("User export does not belong to this user")
 
@@ -306,7 +308,7 @@ def build_user_data_document(user: User, user_id: int) -> dict[str, Any]:
     }
 
     from app.services.nutrition_portability import export_bundle
-    bundle = export_bundle(user_id)
+    bundle = export_bundle(user_id, validate=validate_bundle)
     if bundle is not None:
         document['data']['nutrition_intelligence'] = [bundle]
     return document
@@ -322,13 +324,49 @@ class UserDataJsonExporter(BaseExporter):
             extension="json",
         )
 
-    def write(self, resource: User, user_id: int, output: BinaryIO) -> None:
-        document = validated_user_data_document(resource, user_id)
+    def write(
+        self, resource: User, user_id: int, output: BinaryIO, *, checkpoint: Callable[[], None] | None = None,
+    ) -> None:
+        if resource.id != user_id:
+            raise ExportError("User export does not belong to this user")
+        document = _read_account_snapshot(user_id)
+        _validate_account_document(document, checkpoint=checkpoint)
         for chunk in iter_json_bytes(document):
+            if checkpoint is not None:
+                checkpoint()
             output.write(chunk)
 
 
-def validated_user_data_document(user: User, user_id: int) -> dict[str, Any]:
-    document = build_user_data_document(user, user_id)
-    validate_json_document(document, "user_data_export")
+def _read_account_snapshot(user_id: int) -> dict[str, Any]:
+    # Login already queried the database. Scope a new session so all domain
+    # reads, including lazy relationships, share a fresh consistent snapshot.
+    with current_app.app_context():
+        engine = db.engine
+        if engine.dialect.name in {"mysql", "mariadb"}:
+            db.session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        elif engine.dialect.name == "sqlite" and engine.url.database not in {None, "", ":memory:"}:
+            # The sqlite driver in legacy mode does not begin on SELECT.
+            db.session.connection().exec_driver_sql("BEGIN")
+        owner = db.session.get(User, user_id)
+        if owner is None:
+            raise ExportError("User export owner is unavailable")
+        return build_user_data_document(owner, user_id, validate_bundle=False)
+
+
+def _validate_account_document(
+    document: dict[str, Any], *, checkpoint: Callable[[], None] | None = None,
+) -> None:
+    from app.services.nutrition_portability import validate_bundle
+
+    validate_json_document(document, "user_data_export", checkpoint=checkpoint, reuse_nutrition=True)
+    # The account schema already validated the embedded bundle structurally.
+    for bundle in document["data"].get("nutrition_intelligence", ()):
+        validate_bundle(bundle, validate_schema=False, checkpoint=checkpoint)
+
+
+def validated_user_data_document(
+    user: User, user_id: int, *, checkpoint: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    document = build_user_data_document(user, user_id, validate_bundle=False)
+    _validate_account_document(document, checkpoint=checkpoint)
     return document

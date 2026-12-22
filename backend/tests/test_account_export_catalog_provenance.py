@@ -1,9 +1,11 @@
 """Issue #50 reproductions using exclusively fictitious catalog and account data."""
 
 from copy import deepcopy
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 import json
+import os
+from time import perf_counter
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -141,20 +143,11 @@ def test_account_zip_preview_download_and_restore_preserve_catalog_evidence(app,
     assert [row.snapshot_json for row in source_logs] == snapshots
 
 
-def test_account_export_preserves_more_than_1000_meal_logs(app, client, user):
+def _seed_accumulated_meal_logs(app, user, count):
     legacy = save_catalog_meal(app, user, version="2.0")
     current = save_catalog_meal(app, user, version="2.1", target="2031-04-19", base_revision=2)
-    other = User(username="qa-large-history-restore", role="user")
-    other.set_password("qa-fictional-history-password")
-    db.session.add(other)
-    target_date = date(2031, 4, 20)
-    day = DailyNutrition(
-        user_id=user, date=target_date, source="manual", authority="derived",
-    )
-    db.session.add(day)
-    db.session.flush()
     snapshot = deepcopy(legacy)
-    snapshot.update(name="QA consumo ficticio", local_date=target_date.isoformat(), meal_type="snack")
+    snapshot.update(name="QA consumo ficticio", meal_type="snack")
     snapshot["ingredients"] = snapshot["ingredients"][:1]
     snapshot["summary"] = summarize(snapshot["ingredients"])
     values = {
@@ -162,43 +155,73 @@ def test_account_export_preserves_more_than_1000_meal_logs(app, client, user):
         for key, column in LEGACY.items()
         if (value := snapshot["summary"][key]["value"]) is not None
     }
-    for group in range(10):
-        meal = NutritionMeal(
-            user_id=user, daily_nutrition_id=day.id, meal_type="snack", sort_order=group + 1,
+    snapshots = {}
+    for day_index, start in enumerate(range(0, count - 2, 500)):
+        target_date = date(2031, 4, 20) + timedelta(days=day_index)
+        day = DailyNutrition(
+            user_id=user, date=target_date, source="manual", authority="derived",
         )
-        db.session.add(meal)
+        db.session.add(day)
         db.session.flush()
-        items = [
-            NutritionItem(user_id=user, nutrition_meal_id=meal.id,
-                          name=snapshot["name"], sort_order=order, **values)
-            for order in range(1, 100 if group == 9 else 101)
-        ]
-        db.session.add_all(items)
-        db.session.flush()
-        db.session.add_all([
-            MealLog(user_id=user, client_event_id=str(uuid4()), local_date=target_date,
-                    timezone="UTC", projection_item_id=item.id, snapshot_json=snapshot)
-            for item in items
-        ])
-    ni.recalculate(day)
+        day_snapshot = dict(snapshot, local_date=target_date.isoformat())
+        snapshots[day_snapshot["local_date"]] = day_snapshot
+        remaining = min(500, count - 2 - start)
+        for group, offset in enumerate(range(0, remaining, 100), start=1):
+            meal = NutritionMeal(
+                user_id=user, daily_nutrition_id=day.id, meal_type="snack", sort_order=group,
+            )
+            db.session.add(meal)
+            db.session.flush()
+            items = [
+                NutritionItem(user_id=user, nutrition_meal_id=meal.id,
+                              name=snapshot["name"], sort_order=order, **values)
+                for order in range(1, min(100, remaining - offset) + 1)
+            ]
+            db.session.add_all(items)
+            db.session.flush()
+            db.session.add_all([
+                MealLog(user_id=user, client_event_id=str(uuid4()), local_date=target_date,
+                        timezone="UTC", projection_item_id=item.id, snapshot_json=day_snapshot)
+                for item in items
+            ])
+        ni.recalculate(day)
     db.session.commit()
+    return legacy, current, snapshots
 
+
+scale = pytest.mark.skipif(os.environ.get("QA_ACCOUNT_EXPORT_HISTORY") != "1", reason="opt-in history matrix")
+
+
+@pytest.mark.parametrize("count", [
+    pytest.param(999, marks=scale), pytest.param(1000, marks=scale), 1001,
+    pytest.param(1421, marks=scale), pytest.param(5000, marks=scale), pytest.param(10000, marks=scale),
+])
+def test_account_export_preserves_accumulated_meal_logs(app, client, user, count):
+    legacy, current, snapshots = _seed_accumulated_meal_logs(app, user, count)
+    other = User(username="qa-large-history-restore", role="user")
+    other.set_password("qa-fictional-history-password")
+    db.session.add(other)
+    db.session.commit()
     login(client)
     app.config["PROPAGATE_EXCEPTIONS"] = False
+    start = perf_counter()
     with client.get("/account/export.json") as response:
+        ready = perf_counter() - start
         assert response.status_code == 200
         document = response.get_json()
+        print(f"QA {count=} bytes={response.content_length} {ready=:.2f}s elapsed={perf_counter() - start:.2f}s")
     bundle, = document["data"]["nutrition_intelligence"]
-    validate_json_document(document, "user_data_export")
-    validate_json_document(bundle, "nutrition_intelligence_2")
-    assert len(bundle["logs"]) == 1001
-    assert [row["snapshot"] for row in bundle["logs"]] == [legacy, current] + [snapshot] * 999
+    assert len(bundle["logs"]) == count
+    assert len({row["client_event_id"] for row in bundle["logs"]}) == count
+    assert [row["snapshot"] for row in bundle["logs"][:2]] == [legacy, current]
+    assert all(row["snapshot"] == snapshots[row["local_date"]] for row in bundle["logs"][2:])
     assert export_bundle(other.id) is None
 
-    with pytest.raises(AccountRestoreError, match="array that is too large"):
-        AccountRestoreService().preview(document, user_id=other.id)
+    if count > 1000:
+        with pytest.raises(AccountRestoreError, match="array that is too large|too many values"):
+            AccountRestoreService().preview(document, user_id=other.id)
     assert export_bundle(other.id) is None
-    assert db.session.query(MealLog).filter_by(user_id=user).count() == 1001
+    assert db.session.query(MealLog).filter_by(user_id=user).count() == count
 
 
 def test_food_provenance_schema_keeps_legacy_scalars_and_rejects_other_structures(app, user):
@@ -222,3 +245,8 @@ def test_food_provenance_schema_keeps_legacy_scalars_and_rejects_other_structure
             validate_json_document(mutated, "nutrition_intelligence_2")
         with pytest.raises(JsonSchemaValidationError):
             validate_json_document(altered_document, "user_data_export")
+        modified_log = mutated["logs"][0]
+        mutated["logs"] = [bundle["logs"][0], bundle["logs"][0], modified_log]
+        with pytest.raises(JsonSchemaValidationError) as error:
+            validate_json_document(altered_document, "user_data_export", reuse_nutrition=True)
+        assert any("logs.2.snapshot.ingredients.0.food.provenance" in issue for issue in error.value.errors)

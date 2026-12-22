@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import uuid
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 from zipfile import BadZipFile, ZIP_STORED, ZipFile, ZipInfo
 
 from flask import current_app
@@ -68,6 +68,12 @@ _UPLOAD_STATUSES = {"pending", "imported", "duplicate", "error"}
 
 class BackupError(ValueError):
     pass
+
+
+class BackupPreflightError(BackupError):
+    def __init__(self, preview: dict[str, Any]):
+        super().__init__(preview["errors"][0])
+        self.preview = preview
 
 
 class BackupSecurityError(BackupError):
@@ -376,13 +382,23 @@ class BackupArchiveReader:
 class AccountBackupService:
     """Create complete account ZIP backups in managed generated storage."""
 
-    def preview(self, user: User, *, user_id: int) -> dict[str, Any]:
+    def preview(
+        self, user: User, *, user_id: int, checkpoint: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        _, preview = self._prepare(user, user_id=user_id, collect_account=False, checkpoint=checkpoint)
+        return preview
+
+    def _prepare(
+        self, user: User, *, user_id: int, collect_account: bool, checkpoint: Callable[[], None] | None,
+    ) -> tuple[list[_BackupSource], dict[str, Any]]:
         if user.id != user_id:
             raise BackupError("Backup account does not belong to this user")
-        document = validated_user_data_document(user, user_id)
-        sources, warnings, errors = self._sources(document, user_id=user_id)
+        document = validated_user_data_document(user, user_id, checkpoint=checkpoint)
+        sources, warnings, errors = self._sources(
+            document, user_id=user_id, collect_account=collect_account, checkpoint=checkpoint,
+        )
         entries = [source.entry for source in sources]
-        return {
+        return sources, {
             "valid": not errors,
             "read_only": True,
             "data_sections": {
@@ -400,15 +416,14 @@ class AccountBackupService:
             "errors": errors,
         }
 
-    def create(self, user: User, *, user_id: int) -> ExportRecord:
-        if user.id != user_id:
-            raise BackupError("Backup account does not belong to this user")
-        sources, warnings, errors = self._sources(
-            validated_user_data_document(user, user_id), user_id=user_id,
-        )
-        if errors:
-            raise BackupError(errors[0])
+    def create(
+        self, user: User, *, user_id: int, checkpoint: Callable[[], None] | None = None,
+    ) -> ExportRecord:
+        sources, preview = self._prepare(user, user_id=user_id, collect_account=True, checkpoint=checkpoint)
+        if not preview["valid"]:
+            raise BackupPreflightError(preview)
 
+        warnings = preview["warnings"]
         entries = [source.entry for source in sources]
         manifest = self._manifest(user_id=user_id, entries=entries, warnings=warnings)
         manifest_bytes = _json_bytes(manifest)
@@ -508,22 +523,26 @@ class AccountBackupService:
         account_payload: dict[str, Any],
         *,
         user_id: int,
+        collect_account: bool,
+        checkpoint: Callable[[], None] | None,
     ) -> tuple[list[_BackupSource], list[str], list[str]]:
         warnings: list[str] = []
         errors: list[str] = []
         account_size = 0
-        account_digest = hashlib.sha256()
         with BytesIO() as account_buffer:
             for chunk in iter_json_bytes(account_payload):
-                account_digest.update(chunk)
+                if checkpoint is not None:
+                    checkpoint()
                 account_size += len(chunk)
-                if account_size <= MAX_ACCOUNT_EXPORT_BYTES:
-                    account_buffer.write(chunk)
-                elif not account_buffer.closed:
-                    account_buffer.close()
-            account_bytes = None if account_buffer.closed else account_buffer.getvalue()
-        if account_bytes is None:
+                if collect_account and not account_buffer.closed:
+                    if account_size <= MAX_ACCOUNT_EXPORT_BYTES:
+                        account_buffer.write(chunk)
+                    else:
+                        account_buffer.close()
+            account_bytes = account_buffer.getvalue() if collect_account and not account_buffer.closed else None
+        if account_size > MAX_ACCOUNT_EXPORT_BYTES:
             errors.append("Account export exceeds the 10 MB backup limit")
+        account_digest = hashlib.sha256(account_bytes).hexdigest() if account_bytes is not None else None
         sources: list[_BackupSource] = [
             _BackupSource(
                 entry={
@@ -533,7 +552,7 @@ class AccountBackupService:
                     "original_filename": "user_data_export.json",
                     "media_type": "application/json",
                     "size_bytes": account_size,
-                    "sha256": account_digest.hexdigest(),
+                    "sha256": account_digest,
                     "source_record_type": None,
                     "source_record_id": None,
                     "source_file_id": None,
@@ -551,6 +570,8 @@ class AccountBackupService:
             .order_by(UploadedFile.id)
         ).scalars().all()
         for upload in uploads:
+            if checkpoint is not None:
+                checkpoint()
             logical_id = f"raw_{upload.id}"
             try:
                 path = _data_path(upload.storage_path)
@@ -598,6 +619,8 @@ class AccountBackupService:
             .order_by(ExportRecord.id)
         ).scalars().all()
         for record in exports:
+            if checkpoint is not None:
+                checkpoint()
             logical_id = f"generated_{record.id}"
             try:
                 path = _data_path(record.relative_path)

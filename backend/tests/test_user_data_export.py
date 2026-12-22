@@ -33,7 +33,7 @@ def test_account_export_cleans_up_failed_generation(client, user, monkeypatch, c
 
     temporary_export = BytesIO()
 
-    def fail_after_writing(exporter, owner, owner_id, output):
+    def fail_after_writing(exporter, owner, owner_id, output, **kwargs):
         assert owner.id == owner_id == user
         output.write(b'{"qa": "incomplete')
         raise error("QA private fixture sentinel")

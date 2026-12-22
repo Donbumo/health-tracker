@@ -17,7 +17,7 @@ from app.services.nutrition_intelligence import hash_document, lock_owner, recal
 from app.services.validation import validate_json_document
 
 
-def export_bundle(user_id):
+def export_bundle(user_id, *, validate=True):
     logs=db.session.execute(db.select(MealLog).where(MealLog.user_id==user_id).order_by(MealLog.id)).scalars().all()
     foods=db.session.execute(db.select(FoodProduct).where(FoodProduct.user_id==user_id)).scalars().all()
     recipes=db.session.execute(db.select(Recipe).where(Recipe.user_id==user_id,Recipe.nutrition_snapshot_json.is_not(None))).scalars().all()
@@ -55,7 +55,8 @@ def export_bundle(user_id):
         bundle['schema_version']='2.1'
         bundle['plans']=[{'identity':p.public_id,'revision':p.revision,'name':p.name,'snapshot':copy.deepcopy(p.snapshot_json)} for p in plans]
         bundle['receipts']=[{'event_key':r.event_key,'source_sha256':r.source_sha256,'document':copy.deepcopy(r.raw_payload_json),'result':copy.deepcopy(r.result_json)} for r in receipts]
-    validate_bundle(bundle)
+    if validate:
+        validate_bundle(bundle)
     return bundle
 
 
@@ -79,15 +80,25 @@ def validate_snapshot(snapshot,plan=False):
         raise NutritionError('Composición calculada del snapshot no coincide.')
 
 
-def validate_bundle(bundle):
-    validate_json_document(bundle,'nutrition_intelligence_2')
+def validate_bundle(bundle, *, validate_schema=True, checkpoint=None):
+    if validate_schema:
+        validate_json_document(bundle,'nutrition_intelligence_2')
     for food in bundle['foods']:
+        if checkpoint is not None:
+            checkpoint()
         validate_vector(food['nutrition'].get('nutrients',{}))
     for row in bundle['templates']+bundle['logs']:
+        if checkpoint is not None:
+            checkpoint()
         validate_snapshot(row['snapshot'])
     for plan in bundle.get('plans',[]):
-        for meal in plan['snapshot']['meals']:validate_snapshot(meal['snapshot'],plan=True)
+        for meal in plan['snapshot']['meals']:
+            if checkpoint is not None:
+                checkpoint()
+            validate_snapshot(meal['snapshot'],plan=True)
     for receipt in bundle.get('receipts',[]):
+        if checkpoint is not None:
+            checkpoint()
         validate_json_document(receipt['document'],'nutrition_import_2_1')
         if receipt['event_key']!=receipt['document']['data']['event_key'] or receipt['source_sha256']!=receipt['document']['data']['source_sha256']:
             raise NutritionError('Identidad de recibo y documento no coincide.')

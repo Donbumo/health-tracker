@@ -314,8 +314,7 @@
                     "brand",
                     "nutrition"
                   ]
-                },
-                "maxItems": 1000
+                }
               },
               "templates": {
                 "type": "array",
@@ -351,8 +350,7 @@
                     "name",
                     "snapshot"
                   ]
-                },
-                "maxItems": 1000
+                }
               },
               "logs": {
                 "type": "array",
@@ -426,8 +424,7 @@
                     "item_order",
                     "snapshot"
                   ]
-                },
-                "maxItems": 1000
+                }
               },
               "authorities": {
                 "type": "array",
@@ -461,12 +458,10 @@
                     "authority",
                     "baseline"
                   ]
-                },
-                "maxItems": 1000
+                }
               },
               "plans": {
                 "type": "array",
-                "maxItems": 1000,
                 "items": {
                   "type": "object",
                   "additionalProperties": false,
@@ -498,7 +493,6 @@
               },
               "receipts": {
                 "type": "array",
-                "maxItems": 1000,
                 "items": {
                   "type": "object",
                   "additionalProperties": false,

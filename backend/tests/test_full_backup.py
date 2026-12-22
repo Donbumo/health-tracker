@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import pytest
@@ -30,6 +31,7 @@ from app.services.backups import (
     _json_bytes,
 )
 from app.services.exporters.user_data import build_user_data_document
+from tests.conftest import login
 from tests.test_account_restore import _complete_account_payload, _semantic_export
 
 
@@ -43,6 +45,32 @@ def _user(username: str) -> User:
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def test_zip_preview_and_blocked_post_size_account_once_without_hashing(app, client, user, monkeypatch):
+    login(client)
+    document = build_user_data_document(db.session.get(User, user), user)
+    expected_bytes = len(_json_bytes(document))
+    monkeypatch.setattr(backups_module, "MAX_ACCOUNT_EXPORT_BYTES", expected_bytes - 1)
+    projections = []
+
+    def project(owner, owner_id, **kwargs):
+        assert owner.id == owner_id == user
+        projections.append(owner_id)
+        return document
+
+    def unexpected_account_hash(*args, **kwargs):
+        pytest.fail("Blocked ZIP preflight hashed the account JSON")
+
+    monkeypatch.setattr(backups_module, "validated_user_data_document", project)
+    monkeypatch.setattr(backups_module, "hashlib", SimpleNamespace(sha256=unexpected_account_hash))
+    for send in (client.get, client.post):
+        response = send("/account/backups/new")
+        assert response.status_code == 200
+        assert f"{expected_bytes} bytes" in response.text
+        assert "Account export exceeds the 10 MB backup limit" in response.text
+    assert projections == [user, user]
+    assert db.session.query(ExportRecord).count() == 0
 
 
 def _source_account(app, user_id: int) -> dict[str, object]:

@@ -2,7 +2,7 @@ import json
 import csv
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 class ExportError(ValueError):
@@ -71,17 +71,18 @@ class BaseExporter(ABC):
             raise ExportError("Resource does not belong to this user")
 
 
+def _json_encoder() -> json.JSONEncoder:
+    return json.JSONEncoder(ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
+
+
 def serialize_json(document: dict[str, Any]) -> bytes:
-    return (
-        json.dumps(
-            document,
-            ensure_ascii=False,
-            sort_keys=True,
-            indent=2,
-            allow_nan=False,
-        )
-        + "\n"
-    ).encode("utf-8")
+    return (_json_encoder().encode(document) + "\n").encode("utf-8")
+
+
+def iter_json_bytes(document: dict[str, Any]) -> Iterator[bytes]:
+    for chunk in _json_encoder().iterencode(document):
+        yield chunk.encode("utf-8")
+    yield b"\n"
 
 
 # TODO: Add an ExportRecord model if persisted export auditing becomes a product
